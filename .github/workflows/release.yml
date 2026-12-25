@@ -21,9 +21,10 @@ jobs:
         run: |
           release="$RUNNER_TEMP/beam-release"
           tools="$ANDROID_HOME/build-tools/36.0.0"
+          apk_name="xreal-beam-audio-keepalive.apk"
           gh release download "$GITHUB_REF_NAME" --dir "$release" \
-            --pattern 'beam-audio-keepalive.apk' --pattern 'LICENSE.txt'
-          apk="$release/beam-audio-keepalive.apk"
+            --pattern "$apk_name" --pattern 'LICENSE.txt'
+          apk="$release/$apk_name"
           version="${GITHUB_REF_NAME#v}"
           badging=$("$tools/aapt" dump badging "$apk")
           manifest=$(cat AndroidManifest.xml)

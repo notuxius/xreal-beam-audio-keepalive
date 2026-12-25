@@ -1,4 +1,4 @@
-# Beam Audio Keepalive
+# XREAL Beam Audio Keepalive
 
 Android app for the original XREAL Beam. Auto Keepalive keeps the DisplayPort audio output open while the glasses are connected. Optional boot video recovery detects a DisplayPort clock timeout and briefly sleeps and wakes the Beam. Version 1.13 was tested on Beam OS 384 with Air 2 Pro glasses.
 
@@ -6,10 +6,10 @@ To make the Air 2 Pro switch to DisplayPort audio automatically at power-up, see
 
 ## Install
 
-Download `beam-audio-keepalive.apk` from [Releases](../../releases/latest) and install it on the Beam with ADB.
+Download the APK from [Releases](../../releases/latest) and save it as `xreal-beam-audio-keepalive.apk`. Install it on the Beam with ADB.
 
 ```sh
-adb install -r beam-audio-keepalive.apk
+adb install -r xreal-beam-audio-keepalive.apk
 ```
 
 Open the app once, enable **Auto Keepalive**, and use **Done** to close settings. The app starts Auto Keepalive after reboot while the setting is enabled. If you deliberately force-stop the app, open it again to let Android resume delivering its boot event.
@@ -79,4 +79,4 @@ try { & "$tools/aapt.exe" add unsigned.apk classes.dex } finally { Pop-Location 
 & "$tools/zipalign.exe" -f 4 build/unsigned.apk build/aligned.apk
 ```
 
-Sign `build/aligned.apk` with `apksigner` and your own Android signing key. Use the release APK for in-place updates to an installation signed with the release key.
+Sign `build/aligned.apk` with your own Android signing key, passing `--out xreal-beam-audio-keepalive.apk` to `apksigner sign`. Use the release APK for in-place updates to an installation signed with the release key.
