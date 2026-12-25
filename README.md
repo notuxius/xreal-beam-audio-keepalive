@@ -2,6 +2,8 @@
 
 Android app for the original XREAL Beam. Auto Keepalive keeps the DisplayPort audio output open while the glasses are connected. Optional boot video recovery detects a DisplayPort clock timeout and briefly sleeps and wakes the Beam. Version 1.13 was tested on Beam OS 384 with Air 2 Pro glasses.
 
+To make the Air 2 Pro switch to DisplayPort audio automatically at power-up, see the experimental firmware in [XREAL Firmware Tools](https://github.com/notuxius/xreal-firmware-tools).
+
 ## Install
 
 Download `beam-audio-keepalive.apk` from [Releases](../../releases/latest) and install it on the Beam with ADB.
