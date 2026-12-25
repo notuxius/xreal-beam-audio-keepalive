@@ -21,6 +21,8 @@ import java.util.regex.Pattern;
 public final class PlayerControls extends AccessibilityService {
     private static final String TAG = "BeamPlayerControls";
     private static final String NO_PLAY_BUTTON = "couldn't find a visible Play button";
+    static final Pattern PAUSE = Pattern.compile("\\s*pause(?:\\s+(?:video|playback))?\\s*",
+            Pattern.CASE_INSENSITIVE);
     private static PlayerControls connected;
 
     static boolean enabled(Context context) {
@@ -32,6 +34,65 @@ public final class PlayerControls extends AccessibilityService {
                     || component.flattenToString().equals(service.getId())) return true;
         }
         return false;
+    }
+
+    static boolean pauseVisibleVideo() {
+        if (connected == null) return false;
+        AccessibilityNodeInfo root = connected.getRootInActiveWindow();
+        if (root == null) return false;
+        List<AccessibilityNodeInfo> matches = new ArrayList<>(2);
+        try {
+            if (root.getPackageName() == null) return false;
+            String app = root.getPackageName().toString();
+            findPlaybackControls(root, app, PAUSE, false, matches);
+            if (matches.size() != 1) return false;
+            AccessibilityNodeInfo label = matches.get(0);
+            if (!label.refresh() || !isPlaybackControl(label, app, PAUSE, false)
+                    || !inVideoControls(label, app)) return false;
+            if (label.isClickable()) return label.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+            // Compose can expose the label and a decorative icon under one button.
+            AccessibilityNodeInfo button = label.getParent();
+            if (button == null) return false;
+            try {
+                if (!button.isVisibleToUser() || !button.isEnabled() || !button.isClickable()
+                        || !TextUtils.equals(app, button.getPackageName())
+                        || !TextUtils.isEmpty(button.getContentDescription()) || !TextUtils.isEmpty(button.getText())
+                        || button.getChildCount() > 2) return false;
+                for (int i = 0; i < button.getChildCount(); i++) {
+                    AccessibilityNodeInfo child = button.getChild(i);
+                    if (child == null) return false;
+                    try {
+                        if (!child.equals(label) && (child.isClickable() || !TextUtils.isEmpty(child.getText())
+                                || !TextUtils.isEmpty(child.getContentDescription()))) return false;
+                    } finally {
+                        child.recycle();
+                    }
+                }
+                return label.refresh() && isPlaybackControl(label, app, PAUSE, false)
+                        && button.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+            } finally {
+                button.recycle();
+            }
+        } finally {
+            for (AccessibilityNodeInfo match : matches) match.recycle();
+            root.recycle();
+        }
+    }
+
+    private static boolean inVideoControls(AccessibilityNodeInfo node, CharSequence app) {
+        if (!TextUtils.equals(app, node.getPackageName())) return false;
+        String id = node.getViewIdResourceName();
+        if (id != null) {
+            String name = id.substring(id.lastIndexOf('/') + 1);
+            if (name.contains("video") && (name.contains("control") || name.contains("player"))) return true;
+        }
+        AccessibilityNodeInfo parent = node.getParent();
+        if (parent == null) return false;
+        try {
+            return inVideoControls(parent, app);
+        } finally {
+            parent.recycle();
+        }
     }
 
     static boolean play(String packageName, BooleanSupplier stillPaused, boolean mx) {
@@ -67,11 +128,11 @@ public final class PlayerControls extends AccessibilityService {
         try {
             if (!TextUtils.equals(packageName, root.getPackageName())) return NO_PLAY_BUTTON;
             Pattern play = playLabelPattern(localizedPlayLabel(packageName));
-            findPlayButtons(root, packageName, play, mx, buttons);
+            findPlaybackControls(root, packageName, play, mx, buttons);
             if (buttons.isEmpty()) return NO_PLAY_BUTTON;
             if (buttons.size() > 1) return "found multiple Play buttons";
             AccessibilityNodeInfo button = buttons.get(0);
-            if (button.refresh() && isPlayButton(button, packageName, play, mx) && stillPaused.getAsBoolean()
+            if (button.refresh() && isPlaybackControl(button, packageName, play, mx) && stillPaused.getAsBoolean()
                     && button.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                 return null;
             }
@@ -100,15 +161,15 @@ public final class PlayerControls extends AccessibilityService {
         return Pattern.compile("\\s*(?:" + labels + ")\\s*", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     }
 
-    static boolean matchesPlayLabel(Pattern play, CharSequence description, CharSequence text) {
+    static boolean matchesLabel(Pattern pattern, CharSequence description, CharSequence text) {
         CharSequence label = description == null || description.length() == 0 ? text : description;
-        return label != null && play.matcher(label).matches();
+        return label != null && pattern.matcher(label).matches();
     }
 
-    private static boolean isPlayButton(AccessibilityNodeInfo node, String packageName, Pattern play, boolean mx) {
+    private static boolean isPlaybackControl(AccessibilityNodeInfo node, String packageName, Pattern pattern, boolean mx) {
         return TextUtils.equals(packageName, node.getPackageName()) && node.isVisibleToUser()
-                && node.isEnabled() && node.isClickable()
-                && (matchesPlayLabel(play, node.getContentDescription(), node.getText())
+                && node.isEnabled() && (node.isClickable() || pattern == PAUSE)
+                && (matchesLabel(pattern, node.getContentDescription(), node.getText())
                     || (mx && isUnlabeledMxPlayButton(node.getViewIdResourceName(),
                             node.getContentDescription(), node.getText())));
     }
@@ -118,15 +179,15 @@ public final class PlayerControls extends AccessibilityService {
                 && (description == null || description.length() == 0) && (text == null || text.length() == 0);
     }
 
-    private static void findPlayButtons(AccessibilityNodeInfo node, String packageName, Pattern play,
+    private static void findPlaybackControls(AccessibilityNodeInfo node, String packageName, Pattern pattern,
             boolean mx, List<AccessibilityNodeInfo> buttons) {
         if (!TextUtils.equals(packageName, node.getPackageName()) || !node.isVisibleToUser()) return;
-        if (isPlayButton(node, packageName, play, mx)) buttons.add(AccessibilityNodeInfo.obtain(node));
+        if (isPlaybackControl(node, packageName, pattern, mx)) buttons.add(AccessibilityNodeInfo.obtain(node));
         for (int i = 0, children = node.getChildCount(); i < children && buttons.size() < 2; i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child == null) continue;
             try {
-                findPlayButtons(child, packageName, play, mx, buttons);
+                findPlaybackControls(child, packageName, pattern, mx, buttons);
             } finally {
                 child.recycle();
             }

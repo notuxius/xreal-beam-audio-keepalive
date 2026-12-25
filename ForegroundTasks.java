@@ -26,9 +26,10 @@ final class ForegroundTasks {
             + "\\(com\\.mxtech\\.videoplayer\\.ad\\.ActivityScreen@[^)]+\\): (?:video-)?uri=(.+)$");
     private static final Pattern MX_PLAYBACK = Pattern.compile(
             "^\\s*\\d+\\.\\d+\\s+(\\d+)\\s+\\d+ V MX\\.Player\\.Joint: (Start|Pause) \\[\\d+\\]\\..* ex=null$");
-    private static final String USB_START = "new full-speed USB device number [0-9]+ using xhci-hcd";
-    // shortcut: Beam OS 384 routes the glasses to this host port, recheck on another OS build.
-    private static final Pattern GLASSES_USB_START = Pattern.compile("usb 1-1\\s*: " + USB_START);
+    // The VITURE bridge also enumerates on this port. Wait for the glasses' USB identity.
+    private static final String GLASSES_USB_ID =
+            "usb 1-1\\s*: New USB device found, idVendor=3318, idProduct=0432\\b";
+    private static final Pattern GLASSES_USB_FOUND = Pattern.compile(GLASSES_USB_ID);
     private static final Pattern TIME = Pattern.compile("^\\s*(\\d+)\\.(\\d{3})\\s");
     private final Map<String, Task> activities = new HashMap<>();
     private String foreground = "";
@@ -47,7 +48,7 @@ final class ForegroundTasks {
     }
 
     static Process openUsbLog() throws IOException {
-        return new ProcessBuilder("/system/bin/logcat", "-b", "kernel", "-v", "epoch", "--regex", USB_START)
+        return new ProcessBuilder("/system/bin/logcat", "-b", "kernel", "-v", "epoch", "--regex", GLASSES_USB_ID)
                 .redirectErrorStream(true).start();
     }
 
@@ -99,7 +100,7 @@ final class ForegroundTasks {
                         ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED;
             }
         }
-        if (GLASSES_USB_START.matcher(line).find()
+        if (GLASSES_USB_FOUND.matcher(line).find()
                 || (line.contains("I input   : XREAL XREAL Air 2 Pro as ") && line.contains("/0003:3318:0432."))) {
             return USB_ENUMERATING;
         }

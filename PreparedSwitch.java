@@ -5,12 +5,9 @@ import android.app.Activity;
 import android.app.ActivityManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.graphics.Color;
-import android.graphics.PixelFormat;
 import android.hardware.display.DisplayManager;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
-import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
@@ -19,8 +16,6 @@ import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.Display;
-import android.view.View;
-import android.view.WindowManager;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -40,13 +35,12 @@ final class PreparedSwitch implements DisplayManager.DisplayListener {
     private static final long PAUSE_CHECK_MS = 200;
     private static final long USB_ENUMERATION_MS = 2000;
     private static final long DP_HANDOFF_POLL_MS = 350;
-    // shortcut: match the Beam's Android display fade-out until the glasses' optical fade is measured.
-    private static final long FADE_MS = 400;
     private final PlaybackProtection service;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final HandlerThread thread = new HandlerThread("Beam switch checks");
     private final Handler reader;
     private final AudioManager audio;
+    private final AudioAdjustment adjustment;
     private final DisplayManager displays;
     private final ForegroundTasks tasks = new ForegroundTasks();
     private Process activityLog;
@@ -58,30 +52,33 @@ final class PreparedSwitch implements DisplayManager.DisplayListener {
     private long deadline;
     private int stableOutput;
     private boolean armed;
+    private boolean manualHold;
     private boolean paused;
     private boolean awaitingTap;
-    private boolean revealing;
+    private boolean finishing;
+    private int resumeSequence = -1;
     private int expectedUsb = -1;
     private int expectedWidth;
     private int lastWidth;
     private ForegroundTasks.Task savedApp;
     private SwitchReadiness readiness;
-    private View blackScreen;
     private boolean waitForPlayer;
     private SwitchPlayer switchPlayer;
     private boolean dpHandoffAvailable;
     private long homeHandoffStartedAt;
     private boolean usbUnconfirmed;
+    private final Runnable manualPauseCheck = this::holdManualPause;
     private final Runnable endUnconfirmedUsb = () -> {
         if (!usbUnconfirmed) return;
         usbUnconfirmed = false;
-        finish("USB audio did not connect.", false, true);
+        finish("USB audio did not connect.");
     };
 
     PreparedSwitch(PlaybackProtection service) {
         this.service = service;
         this.audio = service.getSystemService(AudioManager.class);
         this.displays = service.getSystemService(DisplayManager.class);
+        adjustment = AudioAdjustment.listen(service);
         lastWidth = ModeAudioRecovery.modeWidth(displays);
         displays.registerDisplayListener(this, main);
         thread.start();
@@ -94,12 +91,13 @@ final class PreparedSwitch implements DisplayManager.DisplayListener {
     boolean paused() { return paused; }
     boolean automaticSwitch() { return expectedUsb != -1 || expectedWidth != 0; }
     boolean awaitingTap() { return awaitingTap; }
+    boolean awaitingResume() { return manualHold && awaitingTap; }
 
-    private void coverEarlyUsb(ForegroundTasks.Task target) {
+    private void prepareEarlyUsb(ForegroundTasks.Task target) {
         if (armed || closed || target == null || target != tasks.current()
                 || !service.getSystemService(PowerManager.class).isInteractive()
                 || !SilencePlayback.GLASSES_PORT_PARTNER.exists()) return;
-        if (!audio.isMusicActive() && !hasPlayer(target)) return;
+        if (!hasPlayer(target)) return;
         expectedUsb = 1;
         usbUnconfirmed = true;
         Log.i(TAG, "Preparing the player while USB enumerates");
@@ -110,8 +108,8 @@ final class PreparedSwitch implements DisplayManager.DisplayListener {
     @Override public void onDisplayAdded(int id) {}
     @Override public void onDisplayRemoved(int id) {}
 
-    boolean handlesModeSwitch() {
-        return !closed && (armed || (tasks.current() != null && Settings.canDrawOverlays(service)
+    private boolean handlesModeSwitch() {
+        return !closed && (armed || (tasks.current() != null
                 && service.getSystemService(PowerManager.class).isInteractive()
                 && SilencePlayback.GLASSES_PORT_PARTNER.exists()));
     }
@@ -124,11 +122,11 @@ final class PreparedSwitch implements DisplayManager.DisplayListener {
         int previous = lastWidth;
         lastWidth = width;
         if (previous == 0 || !handlesModeSwitch() || homeHandoffStartedAt != 0) return;
-        if (armed && !automaticSwitch() && !revealing) return;
+        if (manualHold) return;
         ForegroundTasks.Task target = armed ? savedApp : tasks.current();
         int route = audioRoute();
         if (target == null || !tasks.canReturnTo(target)
-                || (!armed && (route < 0 || (!hasPlayer(target) && !audio.isMusicActive())))) return;
+                || (!armed && (route < 0 || !hasPlayer(target)))) return;
         expectedWidth = width;
         Log.i(TAG, "Detected display mode change from " + previous + " to " + width);
         int initial = expectedUsb == -1 ? previous | Math.max(route, 0) : 0;
@@ -138,13 +136,14 @@ final class PreparedSwitch implements DisplayManager.DisplayListener {
     private void onAudioSwitch(int route, ForegroundTasks.Task atChange, boolean wasHome) {
         if (closed || !service.getSystemService(PowerManager.class).isInteractive()
                 || !SilencePlayback.GLASSES_PORT_PARTNER.exists()) return;
+        if (manualHold) return;
         if (homeHandoffStartedAt != 0) {
             if (route == 1) finish("USB audio returned.");
             return;
         }
-        if (armed && savedApp != null && (automaticSwitch() || revealing)) {
+        if (armed && savedApp != null && (automaticSwitch() || finishing)) {
             if (route == expectedUsb) {
-                if (usbUnconfirmed) confirmUsb(generation);
+                if (usbUnconfirmed) confirmUsb();
                 return;
             }
             usbUnconfirmed = false;
@@ -153,10 +152,7 @@ final class PreparedSwitch implements DisplayManager.DisplayListener {
             beginSwitch(savedApp, new SwitchReadiness(0), ++generation);
             return;
         }
-        if (armed) {
-            if (route == 1) acknowledgeUsbCover(generation);
-            return;
-        }
+        if (armed) return;
         if (route == 0 && wasHome) {
             beginHomeHandoff();
             return;
@@ -171,12 +167,12 @@ final class PreparedSwitch implements DisplayManager.DisplayListener {
         if (closed) return;
         ForegroundTasks.Task player = tasks.current();
         boolean home = tasks.evaForegroundAt() >= 0;
-        if ((home || (player != null && (hasPlayer(player) || audio.isMusicActive())))
-                && Settings.canDrawOverlays(service) && service.getSystemService(PowerManager.class).isInteractive()) {
+        if (service.getSystemService(PowerManager.class).isInteractive()
+                && (home || (player != null && hasPlayer(player)))) {
             Long token = GlassesCover.pendingDp(service, !home);
             if (token != null) {
-                if (!dpHandoffAvailable) Log.i(TAG, "Glasses support the DP cover handoff");
-                if (token >= 0) main.post(() -> onDpHandoff(player, home, token.intValue()));
+                if (!dpHandoffAvailable) Log.i(TAG, "Glasses report pending DP audio switches");
+                if (token >= 0) main.post(() -> onDpHandoff(player, home));
             }
             dpHandoffAvailable = token != null;
         } else {
@@ -185,40 +181,33 @@ final class PreparedSwitch implements DisplayManager.DisplayListener {
         if (!closed) reader.postDelayed(this::watchDpHandoff, DP_HANDOFF_POLL_MS);
     }
 
-    private void onDpHandoff(ForegroundTasks.Task player, boolean home, int token) {
-        if (closed || player != tasks.current() || !checkDisplay()) return;
+    private void onDpHandoff(ForegroundTasks.Task player, boolean home) {
+        if (closed || armed || player != tasks.current() || !checkDisplay()) return;
         if (home) {
-            if (armed || tasks.evaForegroundAt() < 0) return;
-            if (!beginHomeHandoff()) return;
-        } else if (armed) {
-            if (expectedUsb >= 0 || !paused || savedApp != player) return;
-        } else {
+            if (tasks.evaForegroundAt() >= 0) beginHomeHandoff();
+        } else if (player != null) {
             expectedUsb = 0;
             Log.i(TAG, "Glasses requested DP audio before dropping USB in " + player.packageName);
             beginSwitch(player, new SwitchReadiness(0), ++generation);
         }
-        afterCoverCommit(generation, "DP", () -> GlassesCover.acknowledgeDp(service, token, !home));
     }
 
-    private boolean beginHomeHandoff() {
-        coverScreen(false);
-        if (blackScreen == null) return false;
+    private void beginHomeHandoff() {
         int request = ++generation;
         armed = true;
         homeHandoffStartedAt = System.currentTimeMillis();
         expectedUsb = 0;
         readiness = new SwitchReadiness(0);
-        Log.i(TAG, "Covering stock Beam Home for the DP switch");
+        Log.i(TAG, "Waiting for stock Beam Home during the DP switch");
         waitForSwitch(request);
-        return true;
     }
 
     private void waitForHome(int request) {
         if (request != generation || !checkDisplay()) return;
         if (tasks.evaDrawnSince(homeHandoffStartedAt)) {
-            finish("Beam Home is ready.", true, true);
+            complete("Beam Home is ready.", true);
         } else if (SystemClock.elapsedRealtime() >= deadline) {
-            finish("Timed out waiting for Beam Home.", true, false);
+            complete("Timed out waiting for Beam Home.", true);
         } else {
             main.postDelayed(() -> waitForHome(request), PAUSE_CHECK_MS);
         }
@@ -231,6 +220,7 @@ final class PreparedSwitch implements DisplayManager.DisplayListener {
             return;
         }
         armed = true;
+        manualHold = true;
         int request = ++generation;
         service.showStatus("Checking the current app and audio route…", false);
         startLogMonitor();
@@ -251,66 +241,71 @@ final class PreparedSwitch implements DisplayManager.DisplayListener {
     private void beginSwitch(ForegroundTasks.Task target, SwitchReadiness change, int request) {
         armed = true;
         paused = false;
-        revealing = false;
+        finishing = false;
         awaitingTap = false;
         stableOutput = 0;
         if (savedApp != target) {
-            if (switchPlayer != null) switchPlayer.releaseFocus();
             switchPlayer = new SwitchPlayer(service, audio, tasks, target);
             waitForPlayer = switchPlayer.recognized();
         }
         savedApp = target;
         readiness = change;
-        boolean automatic = automaticSwitch();
         service.stopService(new Intent(service, SilencePlayback.class));
-        if (automatic) {
-            if (waitForPlayer) {
-                coverScreen(false);
-                if (expectedUsb == 1 && !usbUnconfirmed) acknowledgeUsbCover(request);
-            } else {
-                clearScreen();
-            }
-            if (waitForPlayer) switchPlayer.pause(true);
+        if (!manualHold) {
+            waitForSwitch(request);
+            return;
         }
         main.postDelayed(() -> {
             if (request != generation) return;
-            if (!automatic) {
-                if (target != tasks.current()) {
-                    finish("The foreground app changed. Prepare the switch again in that app.");
-                    return;
-                }
-                if (waitForPlayer || switchPlayer.active()) {
-                    waitForPlayer = true;
-                    coverScreen(true);
-                    main.postDelayed(() -> waitForPause(request, SystemClock.elapsedRealtime() + 2500),
-                            blackScreen == null ? 0 : FADE_MS);
-                    return;
-                }
+            if (target != tasks.current()) {
+                finish("The foreground app changed. Prepare the switch again in that app.");
+            } else if (!waitForPlayer && !switchPlayer.active()) {
+                finish("Open a media player before preparing a switch.");
+            } else {
+                waitForPlayer = true;
+                waitForPause(request, SystemClock.elapsedRealtime() + 2500);
             }
-            waitForSwitch(request);
-        }, automatic ? 100 : 350);
+        }, 350);
     }
 
     private void waitForPause(int request, long pauseDeadline) {
         if (request != generation) return;
         if (savedApp != tasks.current()) {
             finish("The foreground app changed. Prepare the switch again in that app.");
-        } else if (!switchPlayer.active() || switchPlayer.paused()) {
-            waitForSwitch(request);
+        } else if (switchPlayer.paused() || (!switchPlayer.active() && !SilencePlayback.otherMusicActive(audio))) {
+            paused = true;
+            offerResume("Playback paused. Tap Resume when ready.");
         } else if (SystemClock.elapsedRealtime() >= pauseDeadline) {
-            finish("Playback is still active. Pause it in the player before switching.", false, true);
+            finish("Playback is still active. Pause it in the player before switching.");
         } else {
-            switchPlayer.pause(false);
+            switchPlayer.pause();
             main.postDelayed(() -> waitForPause(request, pauseDeadline), PAUSE_CHECK_MS);
         }
+    }
+
+    private void offerResume(String status) {
+        awaitingTap = true;
+        service.showStatus(status, true);
+        main.removeCallbacks(manualPauseCheck);
+        holdManualPause();
+    }
+
+    private void holdManualPause() {
+        if (!awaitingResume()) return;
+        if (!tasks.canReturnTo(savedApp)) {
+            finish("The saved app changed.");
+            return;
+        }
+        if (tasks.current() == savedApp) switchPlayer.pause();
+        main.postDelayed(manualPauseCheck, POLL_MS);
     }
 
     private void waitForSwitch(int request) {
         paused = true;
         deadline = SystemClock.elapsedRealtime() + (homeHandoffStartedAt != 0 ? HOME_HANDOFF_MS : ARM_MS);
-        service.showStatus(automaticSwitch() ? "Waiting for the display and audio route to settle."
-                : "Ready. Use the glasses button to switch now.", blackScreen == null);
-        poll(request);
+        adjustment.start(this);
+        service.showStatus(PlaybackProtection.WATCHING, false);
+        main.postDelayed(() -> poll(request), PAUSE_CHECK_MS);
     }
 
     private void poll(int request) {
@@ -321,21 +316,26 @@ final class PreparedSwitch implements DisplayManager.DisplayListener {
             return;
         }
         if (SystemClock.elapsedRealtime() >= deadline) {
-            finish("Switch wait ended.", false, true);
+            finish("Switch wait ended.");
             return;
         }
-        boolean pausePending = pauseIfPlaying(request);
+        boolean pausePending = pauseIfPlaying();
         reader.post(() -> {
             int currentOutput = output();
             main.post(() -> {
                 if (request != generation) return;
                 int candidate = (expectedUsb == -1 || (currentOutput & 1) == expectedUsb)
                         && (expectedWidth == 0 || (currentOutput & ~1) == expectedWidth) ? currentOutput : 0;
-                if (usbUnconfirmed && candidate != 0) confirmUsb(request);
+                if (usbUnconfirmed && candidate != 0) confirmUsb();
                 if (readiness.ready(candidate, SystemClock.elapsedRealtime())) {
                     stableOutput = currentOutput;
+                    // A player switch stops Auto Keepalive. Keep its notice through the DP restart.
+                    if (savedApp == null || (stableOutput & 1) != 0 || !SilencePlayback.canRun(service)) {
+                        adjustment.finish(this);
+                    }
                     Log.i(TAG, "New display mode and audio route settled");
                     if (homeHandoffStartedAt != 0) waitForHome(request);
+                    else if (tasks.current() == savedApp) finishSettled();
                     else returnToApp(null);
                 } else {
                     main.postDelayed(() -> poll(request), pausePending ? PAUSE_CHECK_MS : POLL_MS);
@@ -344,25 +344,21 @@ final class PreparedSwitch implements DisplayManager.DisplayListener {
         });
     }
 
-    private boolean pauseIfPlaying(int request) {
+    private boolean pauseIfPlaying() {
         if (switchPlayer == null || !switchPlayer.active()) return false;
-        if (!waitForPlayer) {
-            waitForPlayer = true;
-            coverScreen(false);
-            if (expectedUsb == 1 && !usbUnconfirmed) acknowledgeUsbCover(request);
-        }
-        switchPlayer.pause(automaticSwitch());
+        waitForPlayer = true;
+        switchPlayer.pause();
         return true;
     }
 
-    private void confirmUsb(int request) {
+    private void confirmUsb() {
         usbUnconfirmed = false;
         main.removeCallbacks(endUnconfirmedUsb);
-        acknowledgeUsbCover(request);
     }
 
     void returnToApp(Activity activity) {
-        if (!armed || revealing || stableOutput == 0 || (activity != null && !awaitingTap)) {
+        if (!armed || finishing || (manualHold ? !awaitingResume() || activity == null
+                : stableOutput == 0 || (activity != null && !awaitingTap))) {
             if (activity != null) activity.finish();
             return;
         }
@@ -372,13 +368,30 @@ final class PreparedSwitch implements DisplayManager.DisplayListener {
         }
         int request = generation;
         awaitingTap = false;
-        service.showStatus("Checking the saved app…", false);
+        main.removeCallbacks(manualPauseCheck);
+        if (manualHold) {
+            resumeSequence = adjustment.pending.resumeRequest();
+            if (resumeSequence < 0) {
+                offerResume("Tap Resume after the sound adjusts.");
+                activity.finish();
+                return;
+            }
+            service.showStatus("Checking the saved app…", false);
+        }
         reader.post(() -> {
             int route = output();
             main.post(() -> {
                 if (request != generation) {
                     if (activity != null) activity.finish();
                     return;
+                }
+                if (manualHold) {
+                    if (route == 0) {
+                        settleAgain(request);
+                        activity.finish();
+                        return;
+                    }
+                    stableOutput = route;
                 }
                 long evaAt = tasks.evaForegroundAt();
                 long readyBy = SystemClock.elapsedRealtime() + PLAYER_READY_MS
@@ -411,7 +424,6 @@ final class PreparedSwitch implements DisplayManager.DisplayListener {
                             return;
                         }
                     }
-                    if (waitForPlayer) coverScreen(false);
                     try {
                         service.getSystemService(ActivityManager.class).moveTaskToFront(savedApp.id, 0);
                     } catch (RuntimeException error) {
@@ -443,7 +455,7 @@ final class PreparedSwitch implements DisplayManager.DisplayListener {
                         finish("The saved app changed.");
                     } else if (route != stableOutput) {
                         settleAgain(request);
-                    } else if (waitForPlayer ? playerReady(request, foregroundAt, now) : foregroundAt >= 0) {
+                    } else if (waitForPlayer ? playerReady(foregroundAt, now) : foregroundAt >= 0) {
                         finishSettled();
                     } else if (waitForPlayer && now < readyBy) {
                         main.postDelayed(() -> confirmReturn(request, activity, readyBy), PAUSE_CHECK_MS);
@@ -451,7 +463,7 @@ final class PreparedSwitch implements DisplayManager.DisplayListener {
                     } else if (activity == null && tasks.evaForegroundAt() >= 0) {
                         offerReturn(request);
                     } else if (foregroundAt >= 0) {
-                        finish("Could not confirm the player was paused.", (stableOutput & 1) == 0, true);
+                        complete("Could not confirm the player was paused.", (stableOutput & 1) == 0);
                     } else {
                         finish("Open the saved app when ready.");
                     }
@@ -462,96 +474,87 @@ final class PreparedSwitch implements DisplayManager.DisplayListener {
     }
 
     private void settleAgain(int request) {
-        revealing = false;
+        finishing = false;
         stableOutput = 0;
-        if (waitForPlayer) coverScreen(false);
+        if (manualHold) {
+            offerResume("Waiting for the display. Tap Resume once it is connected.");
+            return;
+        }
         readiness.ready(0, SystemClock.elapsedRealtime());
+        adjustment.start(this);
         poll(request);
     }
 
     private void offerReturn(int request) {
-        clearScreen();
+        adjustment.finish(this);
         awaitingTap = true;
         main.postDelayed(() -> {
             if (request == generation && awaitingTap) finish("Open the saved app when ready.");
         }, RETURN_MS);
-        service.showStatus("Switch settled. Tap Return to app.", true);
+        service.showStatus("Switch settled. Tap Return to app.", false);
     }
 
     private void finishSettled() {
         Log.i(TAG, "Switch settled in " + savedApp.packageName);
-        finish("Switch settled.", (stableOutput & 1) == 0, true);
+        if (finishing || !checkDisplay()) return;
+        finishing = true;
+        int request = generation;
+        reader.post(() -> {
+            int route = output();
+            main.post(() -> {
+                if (request != generation || !checkDisplay()) return;
+                if (stableOutput != route) {
+                    settleAgain(request);
+                    return;
+                }
+                // Only a successful, explicit Resume tap can send Play.
+                int tap = resumeSequence;
+                SwitchPlayer resume = manualHold && adjustment.pending.canResume(tap)
+                        && tasks.current() == savedApp ? switchPlayer : null;
+                complete("Switch settled.", (stableOutput & 1) == 0);
+                if (resume != null) {
+                    int completed = generation;
+                    resume.resumeManually(main, () -> completed == generation
+                            && adjustment.pending.canResume(tap) && checkDisplay());
+                }
+            });
+        });
     }
 
     void cancel() {
-        if (revealing) complete("Switch cancelled.", false, false);
-        else finish("Switch cancelled.", false, true);
+        finish("Switch cancelled.");
     }
 
     private void finish(String status) {
-        finish(status, false, false);
-    }
-
-    private void finish(String status, boolean displayPortSettled, boolean reveal) {
         if (!armed) return;
-        if (!reveal) {
-            complete(status, displayPortSettled, false);
-            return;
-        }
-        if (revealing) return;
-        revealing = true;
-        int request = generation;
-        int expectedOutput = stableOutput;
-        Runnable completeFade = () -> {
-            if (request != generation || !checkDisplay()) return;
-            reader.post(() -> {
-                int route = output();
-                main.post(() -> {
-                    if (request != generation || !checkDisplay()) return;
-                    if (expectedOutput != 0 && expectedOutput != route && SystemClock.elapsedRealtime() < deadline) {
-                        settleAgain(request);
-                    } else {
-                        complete(status, displayPortSettled, route != 0 && (expectedOutput == 0 || expectedOutput == route));
-                    }
-                });
-            });
-        };
-        View cover = blackScreen;
-        if (cover != null) {
-            Log.i(TAG, "Fading out the black cover over " + FADE_MS + " ms");
-            cover.animate().alpha(0f).setDuration(FADE_MS)
-                    .withEndAction(() -> afterCoverFrame(request, 0f, completeFade));
-        } else {
-            completeFade.run();
-        }
+        boolean manual = manualHold;
+        complete(status, false);
+        if (manual) service.showStatus(status, true);
     }
 
-    private void complete(String status, boolean displayPortSettled, boolean resume) {
-        int request = ++generation;
+    private void complete(String status, boolean displayPortSettled) {
+        generation++;
+        resumeSequence = -1;
         main.removeCallbacks(endUnconfirmedUsb);
+        main.removeCallbacks(manualPauseCheck);
         armed = false;
+        manualHold = false;
         paused = false;
-        revealing = false;
+        finishing = false;
         awaitingTap = false;
         stableOutput = 0;
         homeHandoffStartedAt = 0;
         expectedUsb = -1;
         expectedWidth = 0;
         usbUnconfirmed = false;
-        boolean covered = blackScreen != null;
-        clearScreen();
-        if (switchPlayer != null) {
-            if (resume && tasks.current() == savedApp) {
-                switchPlayer.resume(main, () -> request == generation && checkDisplay());
-            } else {
-                switchPlayer.releaseFocus();
-            }
-        }
         switchPlayer = null;
         savedApp = null;
         Log.i(TAG, status);
-        service.showStatus(status, !covered);
-        SilencePlayback.startIfEnabled(service, displayPortSettled);
+        service.showStatus(PlaybackProtection.WATCHING, false);
+        if (SilencePlayback.startIfEnabled(service, displayPortSettled) && displayPortSettled) {
+            adjustment.pending.awaitTrack(this);
+        }
+        adjustment.finish(this);
     }
 
     void close() {
@@ -559,8 +562,8 @@ final class PreparedSwitch implements DisplayManager.DisplayListener {
         closed = true;
         displays.unregisterDisplayListener(this);
         main.removeCallbacksAndMessages(null);
-        clearScreen();
-        if (switchPlayer != null) switchPlayer.releaseFocus();
+        adjustment.finish(this);
+        adjustment.close();
         reader.removeCallbacksAndMessages(null);
         thread.quitSafely();
         synchronized (tasks) {
@@ -572,89 +575,30 @@ final class PreparedSwitch implements DisplayManager.DisplayListener {
     private boolean checkDisplay() {
         if (service.getSystemService(PowerManager.class).isInteractive()
                 && SilencePlayback.GLASSES_PORT_PARTNER.exists()) return true;
+        if (manualHold && paused) {
+            if (!awaitingResume()) settleAgain(generation);
+            return false;
+        }
         finish("Display unavailable.");
         return false;
     }
 
-    private void acknowledgeUsbCover(int request) {
-        afterCoverCommit(request, "USB", () -> GlassesCover.acknowledge(service));
-    }
-
-    private void afterCoverCommit(int request, String route, Runnable acknowledgement) {
-        if (Build.VERSION.SDK_INT < 29) return;
-        afterCoverFrame(request, 1f, () -> {
-            Log.i(TAG, "Black cover frame committed for " + route + " handoff");
-            reader.post(acknowledgement);
-        });
-    }
-
-    private void afterCoverFrame(int request, float alpha, Runnable action) {
-        View cover = blackScreen;
-        if (cover == null) return;
-        cover.post(() -> {
-            if (request != generation || cover != blackScreen || cover.getAlpha() != alpha) return;
-            Runnable afterFrame = () -> cover.postOnAnimation(() -> {
-                if (request == generation && cover == blackScreen && cover.getAlpha() == alpha) action.run();
-            });
-            if (Build.VERSION.SDK_INT >= 29) {
-                cover.getViewTreeObserver().registerFrameCommitCallback(afterFrame);
-                cover.invalidate();
-            } else {
-                afterFrame.run();
-            }
-        });
-    }
-
-    private void coverScreen(boolean fade) {
-        if (blackScreen != null) {
-            blackScreen.animate().cancel();
-            blackScreen.setAlpha(1f);
-            return;
-        }
-        if (!Settings.canDrawOverlays(service)) return;
-        View view = new View(service);
-        view.setBackgroundColor(Color.BLACK);
-        view.setAlpha(fade ? 0f : 1f);
-        WindowManager.LayoutParams params = new WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                        | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                PixelFormat.TRANSLUCENT);
-        params.setTitle("Beam switch blackout");
-        try {
-            service.getSystemService(WindowManager.class).addView(view, params);
-            blackScreen = view;
-            if (fade) view.animate().alpha(1f).setDuration(FADE_MS);
-        } catch (RuntimeException error) {
-            Log.w(TAG, "Could not cover the glasses display", error);
-        }
-    }
-
-    private void clearScreen() {
-        if (blackScreen == null) return;
-        View view = blackScreen;
-        blackScreen = null;
-        view.animate().cancel();
-        service.getSystemService(WindowManager.class).removeViewImmediate(view);
-    }
-
     private boolean hasPlayer(ForegroundTasks.Task target) {
         return ForegroundTasks.VLC.equals(target.component)
-                || (PlayerAccess.granted(service) && PlayerAccess.hasSession(service, target.packageName));
+                || (PlayerAccess.granted(service) && PlayerAccess.hasSession(service, target.packageName))
+                || SilencePlayback.otherMusicActive(audio);
     }
 
-    private boolean playerReady(int request, long foregroundAt, long now) {
-        pauseIfPlaying(request);
+    private boolean playerReady(long foregroundAt, long now) {
+        pauseIfPlaying();
         boolean ready = foregroundAt >= 0 && System.currentTimeMillis() - foregroundAt >= APP_REOPEN_MS;
         return readiness.playerReady(stableOutput, ready && switchPlayer.paused(), now);
     }
 
     private int output() {
         int width = ModeAudioRecovery.modeWidth(displays);
-        if (width == 0 || !SilencePlayback.GLASSES_PORT_PARTNER.exists() || !SilencePlayback.readDpLink()) return 0;
+        if (width == 0 || !SilencePlayback.GLASSES_PORT_PARTNER.exists()
+                || !Boolean.TRUE.equals(SilencePlayback.readDpLink())) return 0;
         int route = audioRoute();
         return route < 0 ? 0 : width | route;
     }
@@ -716,7 +660,7 @@ final class PreparedSwitch implements DisplayManager.DisplayListener {
                         ForegroundTasks.Task atChange = tasks.current();
                         boolean wasHome = tasks.evaForegroundAt() >= 0;
                         main.post(() -> {
-                            if (route == ForegroundTasks.USB_ENUMERATING) coverEarlyUsb(atChange);
+                            if (route == ForegroundTasks.USB_ENUMERATING) prepareEarlyUsb(atChange);
                             else onAudioSwitch(route, atChange, wasHome);
                         });
                     }

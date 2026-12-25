@@ -8,28 +8,25 @@ import java.util.regex.Pattern;
 
 public final class PreparedSwitchTest {
     public static void main(String[] args) {
-        byte[] coverAck = GlassesCover.coverPacket();
-        assert coverAck.length == 64 && coverAck[0] == (byte) 0xFD && coverAck[5] == 20;
-        assert coverAck[15] == 0x2B && coverAck[22] == (byte) 0xA7 && coverAck[23] == (byte) 0xAD
-                && coverAck[24] == 4;
-        assert ByteBuffer.wrap(coverAck).order(ByteOrder.LITTLE_ENDIAN).getInt(1) == 0xD6B06E8E;
+        byte[] request = GlassesCover.dpRequestPacket();
+        assert request.length == 64 && request[0] == (byte) 0xFD && request[5] == 20;
+        assert request[15] == 0x2B && request[22] == (byte) 0xA7 && request[23] == (byte) 0xAD
+                && request[24] == 5;
+        assert ByteBuffer.wrap(request).order(ByteOrder.LITTLE_ENDIAN).getInt(1) == 0xA1B75E18;
         byte[] reply = new byte[64];
         reply[0] = (byte) 0xFD;
         reply[15] = 0x18;
-        assert GlassesCover.acknowledgementStatus(reply, 64) == -1;
+        assert GlassesCover.pendingDpToken(reply, 64) == -1;
         reply[15] = 0x2B;
         System.arraycopy(new byte[] {'B', 'H', 'A', '1', 1}, 0, reply, 23, 5);
-        assert GlassesCover.acknowledgementStatus(reply, 64) == 1;
-        reply[27] = 0;
-        assert GlassesCover.acknowledgementStatus(reply, 64) == 0;
+        assert GlassesCover.pendingDpToken(reply, 64) == -1;
         reply[25] = 'D';
         reply[27] = 1;
         ByteBuffer.wrap(reply).order(ByteOrder.LITTLE_ENDIAN).putInt(28, 0xFE123456);
         assert GlassesCover.pendingDpToken(reply, 32) == 0xFE123456L;
         assert GlassesCover.pendingDpToken(reply, 31) == -1;
-        byte[] dpAck = GlassesCover.coverPacket(6, 0xFE123456);
-        assert dpAck[5] == 24 && dpAck[24] == 6;
-        assert ByteBuffer.wrap(dpAck).order(ByteOrder.LITTLE_ENDIAN).getInt(25) == 0xFE123456;
+        reply[27] = 0;
+        assert GlassesCover.pendingDpToken(reply, 32) == -1;
 
         verifySwitch(1920, 3840);
         verifySwitch(3840, 1920);
@@ -54,16 +51,21 @@ public final class PreparedSwitchTest {
         assert !PlayerAccess.sameMedia(true, "id:media/0", "id:media/0", movie, "file:///movies/other.mp4");
         assert PlayerAccess.sameMedia(true, "id:media/42", "id:media/42", movie, null);
 
+        assert PlayerControls.matchesLabel(PlayerControls.PAUSE, "Pause", null);
+        assert PlayerControls.matchesLabel(PlayerControls.PAUSE, null, "Pause video");
+        assert !PlayerControls.matchesLabel(PlayerControls.PAUSE, "Play", "Pause");
+        assert !PlayerControls.matchesLabel(PlayerControls.PAUSE, "Play/Pause", null);
+        assert !PlayerControls.matchesLabel(PlayerControls.PAUSE, "Pause download", null);
         Pattern play = PlayerControls.playLabelPattern(null);
-        assert PlayerControls.matchesPlayLabel(play, "  PLAY video ", null);
-        assert PlayerControls.matchesPlayLabel(play, null, "Resume playback");
-        assert !PlayerControls.matchesPlayLabel(play, "Pause", "Play");
-        assert !PlayerControls.matchesPlayLabel(play, "Play next", null);
-        assert !PlayerControls.matchesPlayLabel(play, "Replay", null);
-        assert !PlayerControls.matchesPlayLabel(play, null, null);
+        assert PlayerControls.matchesLabel(play, "  PLAY video ", null);
+        assert PlayerControls.matchesLabel(play, null, "Resume playback");
+        assert !PlayerControls.matchesLabel(play, "Pause", "Play");
+        assert !PlayerControls.matchesLabel(play, "Play next", null);
+        assert !PlayerControls.matchesLabel(play, "Replay", null);
+        assert !PlayerControls.matchesLabel(play, null, null);
         Pattern localizedPlay = PlayerControls.playLabelPattern("Lire (vid\u00e9o)");
-        assert PlayerControls.matchesPlayLabel(localizedPlay, "LIRE (VID\u00c9O)", null);
-        assert !PlayerControls.matchesPlayLabel(localizedPlay, "Lire vid\u00e9o", null);
+        assert PlayerControls.matchesLabel(localizedPlay, "LIRE (VID\u00c9O)", null);
+        assert !PlayerControls.matchesLabel(localizedPlay, "Lire vid\u00e9o", null);
         assert PlayerControls.isUnlabeledMxPlayButton("com.mxtech.videoplayer.ad:id/playpause", null, "");
         assert !PlayerControls.isUnlabeledMxPlayButton("com.mxtech.videoplayer.ad:id/playpause", "Pause", null);
         assert !PlayerControls.isUnlabeledMxPlayButton("org.example.player:id/playpause", null, "");
@@ -97,9 +99,12 @@ public final class PreparedSwitchTest {
         tasks.accept("1008.000 442 568 I wm_set_resumed_activity: [0,org.example.player/.Activity,start]");
         assert !tasks.evaDrawnSince(1000001);
         assert tasks.accept("1000.000 0 0 I usb 1-1 : new full-speed USB device number 15 using xhci-hcd")
+                == -1;
+        assert tasks.accept("1000.001 0 0 I usb 1-1 : New USB device found, idVendor=06cb, idProduct=7100, bcdDevice= 1.c4")
+                == -1;
+        assert tasks.accept("1000.002 0 0 I usb 1-2 : New USB device found, idVendor=3318, idProduct=0432") == -1;
+        assert tasks.accept("1000.003 0 0 I usb 1-1 : New USB device found, idVendor=3318, idProduct=0432, bcdDevice= 1.00")
                 == ForegroundTasks.USB_ENUMERATING;
-        assert tasks.accept("1000.001 0 0 I usb 1-2 : new full-speed USB device number 15 using xhci-hcd") == -1;
-        assert tasks.accept("1000.002 0 0 I usb 1-1 : new high-speed USB device number 15 using xhci-hcd") == -1;
         assert tasks.accept("1000.042 0 0 I input   : XREAL XREAL Air 2 Pro as "
                 + "/devices/platform/usbhost/1-1/1-1:1.6/0003:3318:0432.002C/input/input13")
                 == ForegroundTasks.USB_ENUMERATING;

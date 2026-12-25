@@ -18,7 +18,6 @@ import android.hardware.usb.UsbManager;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
-import android.media.AudioFocusRequest;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioPlaybackConfiguration;
@@ -39,6 +38,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 
 public final class SilencePlayback extends Service implements DisplayManager.DisplayListener {
     private static final String TAG = "BeamAudioKeepalive";
@@ -51,9 +51,10 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
     private static final long STABLE_POLL_MS = 2000;
     // shortcut: this stock Beam's mixer enters standby 3 s after its last track stops.
     private static final long AUDIO_IDLE_MS = 4000;
+    private static final long TRACK_STALL_MS = 4000;
     // The Air 2 Pro can drop and retrain its first link while selecting DP audio.
-    private static final long ATTACH_SETTLE_MS = 4500;
-    private static final long RECOVERY_LIMIT_MS = 8000;
+    private static final long ATTACH_SETTLE_MS = SwitchReadiness.SETTLE_MS;
+    private static final long PAUSE_LIMIT_MS = 8000;
     static final String OS_384 =
             "XREAL/eva/eva:11/RQ3A.210705.001/EVA-202412091511-384:user/release-keys";
     private static final String BEAM_HOME = "ai.nreal.evalauncher";
@@ -61,22 +62,21 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
     static final File GLASSES_PORT_PARTNER = new File("/sys/class/typec/port0-partner");
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable poll = this::pollLink;
+    private final Runnable pauseTimeout = this::endRecoveryPause;
     private HandlerThread readerThread;
     private Handler reader;
     private AudioManager audio;
     private DisplayManager displays;
     private PowerManager power;
     private UsbManager usb;
-    private AudioFocusRequest focus;
+    private AudioAdjustment adjustment;
     private boolean automatic;
+    private boolean linkObserved;
     private boolean linkConnected;
     private int displayModeId;
     private String displayBridge;
     private boolean eligible;
-    private boolean focusAttempted;
     private boolean homeResetAttempted;
-    private boolean holdingFocus;
-    private long focusDeadline;
     private long linkSettlingSince = -1;
     private long quietSince = -1;
     private long fastPollUntil;
@@ -85,6 +85,13 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
     private int generation;
     private String status;
     private AudioTrack track;
+    private TrackProgress progress;
+    // The glasses handoff monitor also checks for music on its reader thread.
+    private static volatile boolean silencePlaying;
+
+    static boolean otherMusicActive(AudioManager audio) {
+        return audio.isMusicActive() && (!silencePlaying || audio.getActivePlaybackConfigurations().size() > 1);
+    }
 
     static boolean autoEnabled(Context context) {
         return context.getSharedPreferences("keepalive", MODE_PRIVATE).getBoolean(AUTO, false);
@@ -98,11 +105,15 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
         startIfEnabled(context, false);
     }
 
-    static void startIfEnabled(Context context, boolean displayPortSettled) {
-        if (autoEnabled(context) && !ModeAudioRecovery.isRunning() && !PlaybackProtection.switchArmed()) {
-            context.startForegroundService(new Intent(context, SilencePlayback.class).setAction(AUTO)
-                    .putExtra(DP_SETTLED, displayPortSettled));
-        }
+    static boolean canRun(Context context) {
+        return autoEnabled(context) && !ModeAudioRecovery.isRunning();
+    }
+
+    static boolean startIfEnabled(Context context, boolean displayPortSettled) {
+        if (!canRun(context) || PlaybackProtection.switchArmed()) return false;
+        context.startForegroundService(new Intent(context, SilencePlayback.class).setAction(AUTO)
+                .putExtra(DP_SETTLED, displayPortSettled));
+        return true;
     }
 
     public static final class BootReceiver extends BroadcastReceiver {
@@ -147,16 +158,23 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
     };
 
     @Override
+    public void onCreate() {
+        super.onCreate();
+        // A switch may already be waiting for this service, even if the start is cancelled.
+        adjustment = AudioAdjustment.listen(this);
+    }
+
+    @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && STOP.equals(intent.getAction())) {
             setAutoEnabled(this, false);
         }
-        if (!autoEnabled(this) || ModeAudioRecovery.isRunning() || PlaybackProtection.switchArmed()) {
+        if (!canRun(this) || PlaybackProtection.switchArmed()) {
             stopSelf();
             return START_NOT_STICKY;
         }
         if (!automatic) {
-            focusAttempted = homeResetAttempted = intent != null && intent.getBooleanExtra(DP_SETTLED, false);
+            homeResetAttempted = intent != null && intent.getBooleanExtra(DP_SETTLED, false);
             startAutomatic();
         }
         return START_STICKY;
@@ -170,13 +188,6 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
         displays = getSystemService(DisplayManager.class);
         power = getSystemService(PowerManager.class);
         usb = getSystemService(UsbManager.class);
-        focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-                .setAudioAttributes(mediaAttributes())
-                .setOnAudioFocusChangeListener(change -> {
-                    if (change == AudioManager.AUDIOFOCUS_LOSS
-                            || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) releaseFocus();
-                }, main)
-                .build();
         readerThread = new HandlerThread("Beam DP connection");
         readerThread.start();
         reader = new Handler(readerThread.getLooper());
@@ -228,13 +239,13 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
         int request = generation;
         reader.post(() -> {
             boolean plugged = GLASSES_PORT_PARTNER.exists();
-            boolean connected = plugged && readDpLink();
-            String bridge = connected ? displayBridgeDeviceName() : null;
+            Boolean connected = plugged ? readDpLink() : Boolean.FALSE;
+            String bridge = Boolean.TRUE.equals(connected) ? displayBridgeDeviceName(usb) : null;
             main.post(() -> finishLinkCheck(request, plugged, connected, bridge));
         });
     }
 
-    private String displayBridgeDeviceName() {
+    static String displayBridgeDeviceName(UsbManager usb) {
         if (usb == null) return null;
         for (UsbDevice device : usb.getDeviceList().values()) {
             if (isDisplayBridge(device.getVendorId(), device.getProductId())) return device.getDeviceName();
@@ -246,37 +257,45 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
         return vendorId == 0x06cb && productId == 0x7100; // Synaptics VMM7100
     }
 
-    private void finishLinkCheck(int request, boolean plugged, boolean connected, String bridge) {
+    private void finishLinkCheck(int request, boolean plugged, Boolean connected, String bridge) {
         linkCheckRunning = false;
         boolean recheck = linkCheckRequested || request != generation;
         linkCheckRequested = false;
         if (!automatic || !power.isInteractive()) return;
         long now = SystemClock.elapsedRealtime();
-        if (request == generation) {
+        if (request == generation && connected != null) {
             Display display = displays.getDisplay(Display.DEFAULT_DISPLAY);
             int modeId = display == null ? 0 : display.getMode().getModeId();
             boolean outputChanged = linkConnected && connected
                     && displayPortOutputChanged(displayModeId, modeId, displayBridge, bridge);
             linkSettlingSince = linkSettleStart(now, linkSettlingSince, plugged,
                     (connected && !linkConnected) || outputChanged);
-            if (outputChanged && eligible) {
-                Log.i(TAG, "DisplayPort output changed. Letting audio enter standby.");
-                resetOutput();
-                showStatus("Reopening DisplayPort audio");
+            boolean changed = linkChanged(linkObserved, linkConnected, connected, outputChanged);
+            if (changed) {
+                Log.i(TAG, "DisplayPort output changed");
+                adjustment.changed();
+                if (eligible) resetOutput();
             }
             linkConnected = connected;
             displayBridge = bridge;
             if (!connected) displayModeId = 0;
             else if (modeId != 0) displayModeId = modeId;
+            if (changed && eligible && usingDpOutput()) beginRecovery();
             updateAutomaticPlayback();
+            linkObserved = true;
+            if (!eligible) adjustment.finishTrackWait();
         }
-        boolean recovering = eligible && (track == null || holdingFocus);
+        boolean recovering = eligible && track == null && (quietSince >= 0 || adjustment.pending.adjusting());
         main.postDelayed(poll, recheck ? 0 : linkPollDelay(now, fastPollUntil, linkSettlingSince, recovering));
     }
 
     static boolean displayPortOutputChanged(int previousMode, int mode, String previousBridge, String bridge) {
         // A bridge can get a new USB address while Android still reports the same display mode.
         return (previousMode != 0 && mode != 0 && previousMode != mode) || !Objects.equals(previousBridge, bridge);
+    }
+
+    static boolean linkChanged(boolean observed, boolean before, boolean connected, boolean outputChanged) {
+        return observed && (before != connected || outputChanged);
     }
 
     static long linkSettleStart(long now, long previous, boolean plugged, boolean linkChanged) {
@@ -289,20 +308,29 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
         return now < fastUntil || attaching || recovering ? POLL_MS : STABLE_POLL_MS;
     }
 
-    static boolean readDpLink() {
+    // An unavailable property is not a disconnect. Keep the last good snapshot and retry.
+    static Boolean readDpLink() {
         Process getprop = null;
         try {
             getprop = new ProcessBuilder("/system/bin/getprop", "vendor.hwc.device.display-0").start();
+            if (!getprop.waitFor(1, TimeUnit.SECONDS) || getprop.exitValue() != 0) return null;
             try (BufferedReader output = new BufferedReader(new InputStreamReader(getprop.getInputStream()))) {
-                String value = output.readLine();
-                return value != null && value.startsWith("eDP-1:") && value.endsWith(":connected");
+                return parseDpLink(output.readLine());
             }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return null;
         } catch (IOException error) {
             Log.w(TAG, "Could not read the Beam display connection", error);
-            return false;
+            return null;
         } finally {
             if (getprop != null) getprop.destroy();
         }
+    }
+
+    static Boolean parseDpLink(String value) {
+        if (value == null || value.isEmpty()) return null;
+        return value.startsWith("eDP-1:") && value.endsWith(":connected");
     }
 
     private boolean usingDpOutput() {
@@ -326,6 +354,23 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
         return speaker;
     }
 
+    private void beginRecovery() {
+        adjustment.start(this);
+        adjustment.pending.awaitTrack(this);
+        main.removeCallbacks(pauseTimeout);
+        main.postDelayed(pauseTimeout, PAUSE_LIMIT_MS);
+    }
+
+    private void endRecoveryPause() {
+        main.removeCallbacks(pauseTimeout);
+        adjustment.finish(this);
+    }
+
+    private void finishRecovery() {
+        endRecoveryPause();
+        adjustment.finishTrackWait();
+    }
+
     private void updateAutomaticPlayback() {
         long now = SystemClock.elapsedRealtime();
         if (!usingDpOutput()) {
@@ -333,57 +378,44 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
                 Log.i(TAG, "DP audio unavailable");
                 resetOutput();
             }
+            if (eligible || !power.isInteractive()) finishRecovery();
             eligible = false;
-            if (power.isInteractive()) observeIdleOutput(now);
             showStatus("Waiting for DisplayPort audio");
             return;
         }
         if (!eligible) {
             eligible = true;
+            // USB audio can disappear without the DP link or display mode changing.
+            linkSettlingSince = now;
             Log.i(TAG, "DP audio connected");
+            if (linkObserved) beginRecovery();
             showStatus("Preparing the DisplayPort audio output");
         }
-        if (holdingFocus && now >= focusDeadline) releaseFocus();
-        if (track != null) {
-            if (track.getPlaybackHeadPosition() != 0) releaseFocus();
-            return;
-        }
+        if (track != null && trackRunning(now)) return;
         boolean idle = observeIdleOutput(now);
-        if (now - linkSettlingSince < ATTACH_SETTLE_MS) return;
+        boolean settled = now - linkSettlingSince >= ATTACH_SETTLE_MS;
         if (!idle) {
-            if (reopenHomeOutput(now)) {
+            if (settled && reopenHomeOutput()) {
                 if (usingDpOutput() && startTrack()) {
                     showStatus("Keeping DisplayPort audio open");
                 }
                 return;
             }
-            if (!focusAttempted) {
-                focusAttempted = true;
-                holdingFocus = audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
-                focusDeadline = now + RECOVERY_LIMIT_MS;
-                if (holdingFocus) Log.i(TAG, "Requested a pause to reopen the DP output");
-            }
-            if (!holdingFocus) showStatus("Waiting for the audio output to become idle");
+            if (settled) showStatus("Waiting for the audio output to become idle");
             return;
         }
-        if (now - quietSince < AUDIO_IDLE_MS) return;
+        if (!settled || now - quietSince < AUDIO_IDLE_MS) return;
         if (startTrack()) {
             showStatus("Keeping DisplayPort audio open");
         } else {
             quietSince = now;
-            releaseFocus();
             showStatus("Retrying the DisplayPort audio output");
         }
     }
 
-    private boolean reopenHomeOutput(long now) {
+    private boolean reopenHomeOutput() {
         if (homeResetAttempted || !OS_384.equals(Build.FINGERPRINT)
-                || (focusAttempted && now >= focusDeadline)
                 || audio.getMode() != AudioManager.MODE_NORMAL) return false;
-        AppOpsManager appOps = getSystemService(AppOpsManager.class);
-        if (appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS,
-                android.os.Process.myUid(), getPackageName()) != AppOpsManager.MODE_ALLOWED) return false;
-
         try {
             List<AudioPlaybackConfiguration> playing = audio.getActivePlaybackConfigurations();
             if (playing.size() != 1 || !audio.getActiveRecordingConfigurations().isEmpty()) return false;
@@ -410,6 +442,9 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
     }
 
     private boolean isBeamHomeResumed() {
+        AppOpsManager appOps = getSystemService(AppOpsManager.class);
+        if (appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS,
+                android.os.Process.myUid(), getPackageName()) != AppOpsManager.MODE_ALLOWED) return false;
         long now = System.currentTimeMillis();
         long sinceBoot = now - SystemClock.elapsedRealtime();
         UsageEvents events = getSystemService(UsageStatsManager.class).queryEvents(sinceBoot, now);
@@ -437,11 +472,9 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
     }
 
     private void resetOutput() {
-        focusAttempted = false;
         homeResetAttempted = false;
         quietSince = -1;
         releaseTrack();
-        releaseFocus();
     }
 
     private void stopAutomatic() {
@@ -454,6 +487,7 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
         unregisterReceiver(screen);
         readerThread.quitSafely();
         eligible = false;
+        linkObserved = false;
         linkConnected = false;
         displayModeId = 0;
         displayBridge = null;
@@ -478,6 +512,9 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
                 throw new IllegalStateException("Could not queue the silence loop");
             }
             track.play();
+            progress = new TrackProgress(SystemClock.elapsedRealtime());
+            silencePlaying = true;
+            finishRecovery();
             Log.i(TAG, "DP keepalive track started");
             return true;
         } catch (RuntimeException error) {
@@ -487,6 +524,53 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
         }
     }
 
+    static final class TrackProgress {
+        private int position;
+        private long since;
+
+        TrackProgress(long now) { since = now; }
+
+        boolean needsConfirmation(int head, long now) {
+            if (head != position) {
+                position = head;
+                since = now;
+            } else if (now - since >= TRACK_STALL_MS) {
+                since = now;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private boolean trackRunning(long now) {
+        if (track.getState() != AudioTrack.STATE_INITIALIZED
+                || track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
+            retryTrack();
+            return false;
+        }
+        int position = track.getPlaybackHeadPosition();
+        if (progress.needsConfirmation(position, now)) {
+            // Both poll intervals are multiples of the 500 ms loop. Verify between polls.
+            AudioTrack suspect = track;
+            main.postDelayed(() -> {
+                if (track == suspect && track.getPlaybackHeadPosition() == position) {
+                    retryTrack();
+                    requestLinkCheck();
+                }
+            }, 200);
+        }
+        return true;
+    }
+
+    private void retryTrack() {
+        Log.w(TAG, "DP keepalive track stopped advancing");
+        releaseTrack();
+        // A stalled loop alone does not justify changing Android's audio mode.
+        homeResetAttempted = true;
+        quietSince = -1;
+        showStatus("Retrying the DisplayPort audio output");
+    }
+
     private static AudioAttributes mediaAttributes() {
         return new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build();
     }
@@ -494,14 +578,8 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
     private void releaseTrack() {
         if (track != null) {
             track.release();
+            silencePlaying = false;
             track = null;
-        }
-    }
-
-    private void releaseFocus() {
-        if (holdingFocus) {
-            holdingFocus = false;
-            audio.abandonAudioFocusRequest(focus);
         }
     }
 
@@ -531,6 +609,8 @@ public final class SilencePlayback extends Service implements DisplayManager.Dis
     @Override
     public void onDestroy() {
         stopAutomatic();
+        finishRecovery();
+        adjustment.close();
         releaseTrack();
         main.removeCallbacksAndMessages(null);
         stopForeground(STOP_FOREGROUND_REMOVE);

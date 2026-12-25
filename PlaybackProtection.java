@@ -19,6 +19,7 @@ import android.widget.Toast;
 public final class PlaybackProtection extends Service {
     private static final String TAG = "BeamPlaybackProtection";
     private static final String CHANNEL = "playback_protection";
+    static final String WATCHING = "Apps stay open when EVA resumes.";
     static final String PREPARE = "prepare_switch";
     static final String CANCEL = "cancel_switch";
     static PreparedSwitch preparation;
@@ -50,7 +51,7 @@ public final class PlaybackProtection extends Service {
         if (display == null) {
             getSystemService(NotificationManager.class).createNotificationChannel(
                     new NotificationChannel(CHANNEL, "Playback Protection", NotificationManager.IMPORTANCE_LOW));
-            startForeground(3, notification("Apps stay open when EVA resumes."));
+            startForeground(3, notification(WATCHING));
             try {
                 // A private virtual display keeps Beam OS 384 from force-stopping other tasks when EVA resumes.
                 display = getSystemService(DisplayManager.class).createVirtualDisplay(
@@ -96,7 +97,8 @@ public final class PlaybackProtection extends Service {
         if (armed && preparation.awaitingTap()) {
             PendingIntent resume = PendingIntent.getActivity(this, 0, new Intent(this, ReturnToApp.class),
                     PendingIntent.FLAG_IMMUTABLE);
-            notification.addAction(new Notification.Action.Builder(null, "Return to app", resume).build());
+            String label = preparation.awaitingResume() ? "Resume" : "Return to app";
+            notification.addAction(new Notification.Action.Builder(null, label, resume).build());
         }
         return notification.build();
     }

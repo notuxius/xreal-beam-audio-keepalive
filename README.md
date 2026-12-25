@@ -1,6 +1,6 @@
 # XREAL Beam Audio Keepalive
 
-Android app for the original XREAL Beam. Auto Keepalive keeps the DisplayPort audio output open while the glasses are connected. Optional boot video recovery detects a DisplayPort clock timeout and briefly sleeps and wakes the Beam. Version 1.13 was tested on Beam OS 384 with Air 2 Pro glasses.
+Android app for the original XREAL Beam. Auto Keepalive keeps the DisplayPort audio output open while the glasses are connected. Optional boot video recovery briefly sleeps and wakes the Beam after a DisplayPort clock timeout or a persistent VITURE hub startup at 1024 × 768. Version 1.13 was tested on Beam OS 384 with Air 2 Pro glasses.
 
 To make the Air 2 Pro switch to DisplayPort audio automatically at power-up, see the experimental firmware in [XREAL Firmware Tools](https://github.com/notuxius/xreal-firmware-tools).
 
@@ -14,11 +14,23 @@ adb install -r xreal-beam-audio-keepalive.apk
 
 Open the app once, enable **Auto Keepalive**, and use **Done** to close settings. The app starts Auto Keepalive after reboot while the setting is enabled. If you deliberately force-stop the app, open it again to let Android resume delivering its boot event.
 
-Auto Keepalive lets the audio output enter standby when the display mode changes or when a Synaptics VMM7100 DisplayPort adapter reconnects, even if the Beam still reports a connected display. The app may briefly pause playback so the Beam can reopen the output before Keepalive starts again.
+Auto Keepalive checks that its silent audio loop is still playing. If the loop stops or stalls, Keepalive waits for the output to become idle before restarting it. This retry does not ask your player to pause. If the Beam temporarily cannot report the DisplayPort connection, Keepalive checks again before treating it as a disconnect.
+
+### When the sound changes
+
+While Auto Keepalive, 2D/3D audio recovery or Playback Protection is running, Keepalive requests Pause when Android reports an audio input or output connecting or disconnecting, or when the Beam switches between 2D and 3D. Auto Keepalive also detects DisplayPort link changes and Synaptics VMM7100 adapter reconnects, even if the Beam still reports a connected display.
+
+While the audio route settles, Keepalive shows this notice.
+
+> Keepalive is adjusting the sound. The picture will go black briefly, then return.
+
+If Auto Keepalive needs to reopen DisplayPort audio, the notice stays until the silent track starts. Another change extends the same notice. Playback stays paused. Press Play in the player when ready.
+
+For a continuous notice over full-screen video, open **Show troubleshooting → Allow display over other apps** and grant Keepalive access. The notice leaves player controls usable. Without this permission, Keepalive shows a brief message and keeps the notification in the notification panel until adjustment ends.
 
 ## 2D/3D recovery with audio standby
 
-If you only need sound restored after a 2D/3D switch, turn off **Auto Keepalive**, then open **Show troubleshooting → Start 2D/3D audio recovery**. Recovery briefly pauses playback during a mode change so the Beam can reopen the audio output. It relies on the player responding to Android audio focus. The DisplayPort audio output can enter standby between plays, and the standby click may return. Start recovery again after reboot.
+To let the audio output enter standby between plays, turn off **Auto Keepalive**, then open **Show troubleshooting → Start 2D/3D audio recovery**. Recovery requests Pause so the Beam can reopen the output after a mode change. The standby click may return. Start recovery again after reboot.
 
 To compare battery use on Beam OS 384, use Wi-Fi ADB with the Beam on battery. Compare the previous build with Auto Keepalive, the updated build with Auto Keepalive, and the updated build with only 2D/3D recovery. Keep the same glasses, DP mode, brightness, foreground app, playback state, and Playback Protection setting across runs. After the output settles, take repeated readings from `/sys/class/power_supply/battery/current_now` and `voltage_now` on the Beam. The readings are in microamps and microvolts. Repeat the runs to check how much the averages vary. Separately verify audio after standby, cable reconnect, screen wake, and switches in both directions.
 
@@ -36,21 +48,25 @@ In a separate test, VLC was paused before switching from DisplayPort to USB and 
 
 ### Pause and return to the foreground app
 
-With Playback Protection enabled on OS 384, add **Prepare switch** to Android Quick Settings. Open an app, tap the tile, and wait for **Ready. Switch now.** before using the glasses button. The tile works for 2D/3D and USB/DisplayPort switches in either direction. Keepalive uses Beam log access to find the foreground app and verify that its original activity is still open.
+Playback Protection waits for the new display mode and audio route to stay stable for 4.5 seconds. If EVA takes focus, Keepalive brings the saved app back. If Android blocks the return, tap **Return to app** in the notification. Returning to the app leaves playback paused. Keepalive uses Beam log access to find the foreground player and verify that its original activity is still open.
 
-Keepalive waits for the new display mode and audio route to stay stable for 4.5 seconds. If EVA takes focus, Keepalive brings the saved app back. If Android blocks the return, tap **Return to app** in Quick Settings.
+Playback Protection handles Air 2 Pro USB/DisplayPort switches in 2D and 3D and 2D/3D switches on either audio route. Use **Show troubleshooting → Allow automatic pause** to grant Android Notification access so Keepalive can send Pause directly to the player's media session. It can also send a dedicated Pause key. If playback continues, Keepalive can request audio focus. Some players ignore these requests.
 
-Playback Protection handles Air 2 Pro USB/DisplayPort switches in 2D and 3D and 2D/3D switches on either audio route. Use **Show troubleshooting → Allow automatic pause and resume** to grant Android Notification access so Keepalive can send Pause and Play to the player's media session. It can also send dedicated media keys to the same session. Players without usable session controls can pause and resume by responding to transient audio focus.
+The same **Display over other apps** permission lets Keepalive return to the player automatically.
 
-For automatic return and the black cover, open **Show troubleshooting → Allow automatic return to apps** and grant **Display over other apps** to Keepalive.
+For players that ignore media keys, open **Show troubleshooting → Allow accessibility playback fallback** and enable **Beam Keepalive playback controls** in Android Accessibility. Keepalive can press a single visible button labeled Pause in video controls. Hidden or ambiguous controls are skipped.
 
-To let Keepalive use a player’s on-screen Play button, open **Show troubleshooting → Allow accessibility playback fallback** and enable **Beam Keepalive Play button** in Android Accessibility. If the saved video is still paused after the fade and the media commands, Keepalive looks in the saved player’s window for one visible control labeled Play or Resume. It also recognizes the player’s translated Play label when available. A brief popup announces the attempt. Another popup appears if Keepalive can’t identify or press the button, or can’t confirm that playback resumed.
+### Manual preparation
 
-MX Player 3.5.3 leaves its media session state empty. Keepalive uses its playback logs to verify the same video was playing before the switch and is still paused after the fade. It can then use MX Player’s unlabeled Play/Pause button.
+Use **Prepare switch** in the notification for a manual pause, then tap **Resume** when ready. Only that explicit tap lets Keepalive request Play for the same media if it was playing before the pause. A video already paused stays paused. A new audio change cancels pending Play attempts.
 
-**Prepare switch** fades to black before pausing. Automatic switches cover the player when Keepalive detects the change. Once the player is back and playback is paused, Keepalive fades out the black cover over 400 ms. It then resumes the same media if it was playing before the switch. A video already paused stays paused. The DP-to-USB switch also waits for the player to stay foreground and paused for 2.5 seconds before the fade. Cancel, disconnect, or a timeout clears the cover.
+For manual Resume, the optional accessibility fallback can use a visible Play or Resume button. MX Player 3.5.3 leaves its media session state empty, so Keepalive checks its playback logs before using the unlabeled Play/Pause button for that manual action.
 
 ## Optional boot video recovery
+
+With both Air 2 Pro pairs attached to a VITURE hub, the Beam can start video at 1024 × 768 while both pictures stay black. At boot, Keepalive now checks the active display mode even when the driver reports a successful start. If the same Synaptics VMM7100 reports 1024 × 768 at 60 Hz twice, 4.5 seconds apart, and DisplayPort is connected, Keepalive tries one sleep and wake cycle. A switch to 1080p or a change of hub during that wait cancels the retry.
+
+This experimental check runs only at boot. It cannot see individual hub outputs or detect a black pair when the Beam is already sending 1080p. The existing clock timeout recovery still works independently.
 
 Boot video recovery is available on Beam OS 384. Grant kernel log access once over ADB, then open **Show troubleshooting → Enable boot video recovery** and approve the device administrator prompt. The device administrator declares only the lock policy, which the app uses to sleep the Beam during recovery. The app skips display recovery when the Beam has a secure lock screen.
 
@@ -76,6 +92,7 @@ jar cf build/keepalive.jar -C build/classes .
 & "$tools/d8.bat" --lib $platform --min-api 26 --output build build/keepalive.jar
 Push-Location build
 try { & "$tools/aapt.exe" add unsigned.apk classes.dex } finally { Pop-Location }
+& "$tools/aapt.exe" add build/unsigned.apk LICENSE
 & "$tools/zipalign.exe" -f 4 build/unsigned.apk build/aligned.apk
 ```
 

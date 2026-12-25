@@ -3,6 +3,7 @@ package local.xreal.beamaudiokeepalive;
 import android.app.NotificationManager;
 import android.content.ComponentName;
 import android.content.Context;
+import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.session.MediaController;
 import android.media.session.MediaSession;
@@ -17,6 +18,25 @@ import java.util.Collections;
 import java.util.List;
 
 public final class PlayerAccess extends NotificationListenerService {
+    static void pauseActive(Context context, AudioManager audio) {
+        if (granted(context)) {
+            boolean sent = false;
+            for (MediaController player : sessions(context)) {
+                if (!playing(state(player))) continue;
+                player.getTransportControls().pause();
+                sent = true;
+            }
+            if (sent) return;
+        }
+        // A dedicated Pause is safe even if the player paused itself on disconnect.
+        if (SilencePlayback.otherMusicActive(audio)) sendPauseKey(audio);
+    }
+
+    static void sendPauseKey(AudioManager audio) {
+        audio.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE));
+        audio.dispatchMediaKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE));
+    }
+
     static ComponentName component(Context context) {
         return new ComponentName(context, PlayerAccess.class);
     }

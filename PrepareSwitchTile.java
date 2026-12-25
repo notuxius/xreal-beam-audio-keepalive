@@ -19,12 +19,13 @@ public final class PrepareSwitchTile extends TileService {
         PreparedSwitch preparation = PlaybackProtection.preparation;
         boolean armed = preparation != null && preparation.armed();
         boolean returning = armed && preparation.awaitingTap();
+        boolean canResume = armed && preparation.awaitingResume();
         tile.setState(!PlaybackProtection.enabled(this) ? Tile.STATE_UNAVAILABLE
                 : armed ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
-        tile.setLabel(returning ? "Return to app" : armed ? "Cancel switch" : "Prepare switch");
+        tile.setLabel(canResume ? "Resume" : returning ? "Return to app" : armed ? "Cancel switch" : "Prepare switch");
         if (android.os.Build.VERSION.SDK_INT >= 29) {
-            String paused = armed && preparation.automaticSwitch() ? "Waiting for switch" : "Ready. Switch now.";
-            tile.setSubtitle(armed && !returning ? (preparation.paused() ? paused : "Preparing…") : null);
+            tile.setSubtitle(canResume ? "Playback paused" : armed && !returning
+                    ? (preparation.paused() ? "Waiting for switch" : "Preparing…") : null);
         }
         tile.updateTile();
     }

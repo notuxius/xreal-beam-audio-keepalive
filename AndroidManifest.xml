@@ -1,7 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="local.xreal.beamaudiokeepalive"
-    android:versionCode="42"
-    android:versionName="1.37.2">
+    android:versionCode="43"
+    android:versionName="1.38.0">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="30" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
@@ -41,7 +41,7 @@
             </intent-filter>
         </service>
         <service android:name=".PlayerControls" android:exported="true"
-            android:label="Beam Keepalive Play button"
+            android:label="Beam Keepalive playback controls"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />

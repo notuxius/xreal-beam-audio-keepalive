@@ -81,6 +81,14 @@ public final class Controls extends Activity {
         });
         troubleshooting.addView(recovery);
 
+        if (!Settings.canDrawOverlays(this)) {
+            Button allowOverlay = new Button(this);
+            allowOverlay.setText("Allow display over other apps");
+            allowOverlay.setOnClickListener(view -> startActivity(new Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))));
+            troubleshooting.addView(allowOverlay);
+        }
+
         if (SilencePlayback.OS_384.equals(Build.FINGERPRINT)) {
             boolean protectedPlayback = PlaybackProtection.enabled(this);
             Button protection = new Button(this);
@@ -100,16 +108,9 @@ public final class Controls extends Activity {
                 warning.setText("Stop playback before turning protection off.");
                 warning.setGravity(Gravity.CENTER);
                 troubleshooting.addView(warning);
-                if (!Settings.canDrawOverlays(this)) {
-                    Button allowReturn = new Button(this);
-                    allowReturn.setText("Allow automatic return to apps");
-                    allowReturn.setOnClickListener(view -> startActivity(new Intent(
-                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))));
-                    troubleshooting.addView(allowReturn);
-                }
                 if (!PlayerAccess.granted(this)) {
                     Button allowPause = new Button(this);
-                    allowPause.setText("Allow automatic pause and resume");
+                    allowPause.setText("Allow automatic pause");
                     allowPause.setOnClickListener(view -> startActivity(new Intent(
                             Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)));
                     troubleshooting.addView(allowPause);

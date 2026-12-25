@@ -1,8 +1,6 @@
 package local.xreal.beamaudiokeepalive;
 
 import android.content.Context;
-import android.media.AudioAttributes;
-import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.session.MediaController;
 import android.media.session.MediaSession;
@@ -30,14 +28,9 @@ final class SwitchPlayer {
     private final String originalMedia;
     private final String originalQueueUri;
     private final boolean wasPlaying;
-    private final AudioFocusRequest focus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-            .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
-            .build();
     private MediaSession.Token pauseSession;
     private long nextCommandAt;
     private boolean pauseKeySent;
-    private boolean focusTried;
-    private boolean holdingFocus;
 
     SwitchPlayer(Context context, AudioManager audio, ForegroundTasks tasks, ForegroundTasks.Task target) {
         this.context = context;
@@ -72,20 +65,20 @@ final class SwitchPlayer {
                 || (PlayerAccess.granted(context) && PlayerAccess.hasSession(context, target.packageName));
     }
 
-    boolean canPauseWithFocus() {
-        return originalSession == null && tasks.current() == target && audio.isMusicActive()
+    private boolean canSendPauseKey() {
+        return originalSession == null && tasks.current() == target && SilencePlayback.otherMusicActive(audio)
                 && !PlayerAccess.otherPlayerActive(context, null);
     }
 
     boolean paused() {
         int state = state(controller());
-        return state == PlaybackState.STATE_PAUSED || (state < 0 && holdingFocus && !audio.isMusicActive());
+        return state == PlaybackState.STATE_PAUSED || (state < 0 && !SilencePlayback.otherMusicActive(audio));
     }
 
     boolean active() {
         int state = state(controller());
         return PlayerAccess.playing(state) || (state < 0 && SystemClock.elapsedRealtime() >= nextCommandAt
-                && canPauseWithFocus());
+                && canSendPauseKey());
     }
 
     private int state(MediaController player) {
@@ -94,18 +87,19 @@ final class SwitchPlayer {
         return vlc ? tasks.vlcPlaybackState() : tasks.mxPlaybackState(target, mxMedia);
     }
 
-    void pause(boolean preferFocus) {
+    void pause() {
         if (!tasks.canReturnTo(target)
                 || (tasks.current() != target && tasks.evaForegroundAt() < 0)) return;
         MediaController player = controller();
         int state = state(player);
-        if (state == PlaybackState.STATE_PAUSED) return;
+        if (state == PlaybackState.STATE_PAUSED || (state < 0 && !SilencePlayback.otherMusicActive(audio))) {
+            pauseSession = null;
+            pauseKeySent = false;
+            return;
+        }
         MediaSession.Token token = player == null ? null : player.getSessionToken();
         long now = SystemClock.elapsedRealtime();
         if (now < nextCommandAt) return;
-        boolean focusEligible = !focusTried && (token != null ? PlayerAccess.playing(state) : canPauseWithFocus())
-                && !PlayerAccess.otherPlayerActive(context, token);
-        if (preferFocus && focusEligible && holdFocus(now)) return;
         if (PlayerAccess.playing(state) && token != null && !token.equals(pauseSession)) {
             player.getTransportControls().pause();
             pauseSession = token;
@@ -117,24 +111,13 @@ final class SwitchPlayer {
             pauseKeySent = true;
             nextCommandAt = now + COMMAND_WAIT_MS;
             Log.i(TAG, "Sent media Pause key to " + target.packageName);
-        } else if (focusEligible && !focusTried) {
-            holdFocus(now);
+        } else if (token == null && !pauseKeySent && canSendPauseKey()) {
+            PlayerAccess.sendPauseKey(audio);
+            pauseKeySent = true;
         }
     }
 
-    private boolean holdFocus(long now) {
-        focusTried = true;
-        holdingFocus = audio.requestAudioFocus(focus) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
-        if (holdingFocus) {
-            nextCommandAt = now + COMMAND_WAIT_MS;
-            Log.i(TAG, "Holding transient audio focus for " + target.packageName);
-        }
-        return holdingFocus;
-    }
-
-    void resume(Handler main, BooleanSupplier sameSwitch) {
-        boolean releasedFocus = holdingFocus;
-        releaseFocus();
+    void resumeManually(Handler main, BooleanSupplier sameSwitch) {
         if (tasks.current() != target) return;
         if (!wasPlaying) {
             Log.i(TAG, "Playback was not active before the switch in " + target.packageName);
@@ -148,22 +131,21 @@ final class SwitchPlayer {
             }, RESUME_CHECK_MS);
             return;
         }
-        if (releasedFocus) main.postDelayed(() -> resumeSession(main, sameSwitch), RESUME_CHECK_MS);
-        else resumeSession(main, sameSwitch);
+        resumeSession(main, sameSwitch);
     }
 
     private void resumeSession(Handler main, BooleanSupplier sameSwitch) {
         if (!sameSwitch.getAsBoolean() || tasks.current() != target) return;
         MediaController player = controller();
         if (player == null) {
-            Log.i(TAG, "Saved media session unavailable after the fade in " + target.packageName);
+            Log.i(TAG, "Saved media session unavailable after the switch in " + target.packageName);
             return;
         }
         PlaybackState state = player.getPlaybackState();
         if (state == null || state.getState() != PlaybackState.STATE_PAUSED) return;
         long pausedAt = state.getLastPositionUpdateTime();
         player.getTransportControls().play();
-        Log.i(TAG, "Requested Play after the fade in " + target.packageName);
+        Log.i(TAG, "Requested Play after the switch in " + target.packageName);
         main.postDelayed(() -> {
             if (!stillPaused(sameSwitch, player, pausedAt)) return;
             PlayerAccess.sendKey(player, KeyEvent.KEYCODE_MEDIA_PLAY);
@@ -208,10 +190,4 @@ final class SwitchPlayer {
                 && state.getLastPositionUpdateTime() == pausedAt;
     }
 
-    void releaseFocus() {
-        if (!holdingFocus) return;
-        holdingFocus = false;
-        audio.abandonAudioFocusRequest(focus);
-        Log.i(TAG, "Released switch audio focus");
-    }
 }
